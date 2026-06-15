@@ -3,55 +3,130 @@
 import os
 import shutil
 import re
+import time
 from datetime import datetime
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from xml.etree import ElementTree as ET
 
-from .site import Site, Page, NavItem
+from .site import Site, Page, NavItem, SiteConfig
 from .template import TemplateEngine
+from .search import SearchIndexBuilder
+from .cache import CacheManager
+from .plugins import PluginManager
+from .shortcodes import ShortcodeProcessor
 
 
 class SiteGenerator:
     """站点生成器"""
 
     def __init__(self, source_dir: str, output_dir: str, theme: str = 'default',
-                 include_drafts: bool = False, site_title: str = 'My Site'):
+                 include_drafts: bool = False, site_title: str = 'My Site',
+                 target_lang: Optional[str] = None, force_rebuild: bool = False,
+                 config: Optional[SiteConfig] = None):
         self.source_dir = os.path.abspath(source_dir)
         self.output_dir = os.path.abspath(output_dir)
         self.theme = theme
         self.include_drafts = include_drafts
         self.site_title = site_title
+        self.target_lang = target_lang
+        self.force_rebuild = force_rebuild
+        self.config = config or SiteConfig(title=site_title)
 
-        self.site = Site(source_dir, output_dir, include_drafts)
-        self.template_engine = self._init_template_engine()
+        self.root_dir = self._find_root_dir(self.source_dir)
 
-    def _init_template_engine(self) -> TemplateEngine:
-        """初始化模板引擎"""
-        user_template_dir = os.path.join(self.source_dir, '_templates')
-        if os.path.exists(user_template_dir):
-            return TemplateEngine(user_template_dir)
-        return TemplateEngine()
+        self.cache_manager = CacheManager(self.root_dir)
+        self.plugin_manager = PluginManager(os.path.join(self.root_dir, '_plugins'))
+        self.shortcode_processor = ShortcodeProcessor(os.path.join(self.root_dir, '_shortcodes'))
+
+        self._prepare_dirs()
+
+    def _find_root_dir(self, source_dir: str) -> str:
+        """查找项目根目录（优先查找含_plugins/_templates/.sitegen_cache等标记目录）"""
+        current = source_dir
+        while True:
+            has_markers = any([
+                os.path.exists(os.path.join(current, '_plugins')),
+                os.path.exists(os.path.join(current, '_templates')),
+                os.path.exists(os.path.join(current, '_shortcodes')),
+                os.path.exists(os.path.join(current, '.git')),
+            ])
+            if has_markers or os.path.dirname(current) == current:
+                return current
+            current = os.path.dirname(current)
+        return source_dir
+
+    def _prepare_dirs(self):
+        """准备必要的目录"""
+        self.plugin_manager.load_plugins()
 
     def build(self):
         """构建完整站点"""
         print(f"Building site from {self.source_dir} to {self.output_dir}")
+        print(f"Theme: {self.theme}, Target language: {self.target_lang or 'all'}")
 
-        self.site.build()
+        start_time = time.time()
+        self.cache_manager.load_cache(force=self.force_rebuild)
+        self.cache_manager.start_build()
 
-        self._prepare_output_dir()
+        template_dir = os.path.join(self.root_dir, '_templates')
+        templates_changed = self.cache_manager.check_templates_changed(
+            template_dir if os.path.exists(template_dir) else None
+        )
+
+        self.site = Site(
+            source_dir=self.source_dir,
+            output_dir=self.output_dir,
+            include_drafts=self.include_drafts,
+            target_lang=self.target_lang,
+            config=self.config,
+            plugin_manager=self.plugin_manager,
+            shortcode_processor=self.shortcode_processor
+        )
+        self.site.build(cache_manager=self.cache_manager)
+
+        self.template_engine = self._init_template_engine()
+
+        full_rebuild_needed = self.force_rebuild or templates_changed
+        if full_rebuild_needed:
+            print("Full rebuild required")
+
+        self._prepare_output_dir(clean=full_rebuild_needed)
         self._copy_static_files()
         self._copy_theme_css()
-        self._render_pages()
+        self._render_pages(full_rebuild=full_rebuild_needed)
         self._render_tags_pages()
+        self._generate_search_index_and_page()
         self._generate_sitemap()
         self._generate_rss_feed()
+        self._generate_language_redirect_index()
 
-        print(f"Site built successfully! {len(self.site.pages)} pages generated.")
+        self.plugin_manager.trigger_hook('on_build_complete', {
+            'site': self.site,
+            'pages': self.site.pages,
+            'output_dir': self.output_dir,
+            'source_dir': self.source_dir
+        })
 
-    def _prepare_output_dir(self):
+        self.cache_manager.end_build()
+        self.cache_manager.cleanup_removed_files(self.site._current_file_hashes)
+        self.cache_manager.save_cache()
+
+        total_time = time.time() - start_time
+        print(f"\nSite built successfully!")
+        self.cache_manager.stats.print_summary()
+
+    def _init_template_engine(self) -> TemplateEngine:
+        """初始化模板引擎"""
+        user_template_dir = os.path.join(self.root_dir, '_templates')
+        if os.path.exists(user_template_dir):
+            return TemplateEngine(user_template_dir)
+        return TemplateEngine()
+
+    def _prepare_output_dir(self, clean: bool = False):
         """准备输出目录"""
-        if os.path.exists(self.output_dir):
+        if clean and os.path.exists(self.output_dir):
             shutil.rmtree(self.output_dir)
+            print(f"Cleaned output directory: {self.output_dir}")
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _copy_static_files(self):
@@ -78,29 +153,139 @@ class SiteGenerator:
 
     def _get_theme_css(self) -> str:
         """获取主题CSS内容"""
-        themes = {
-            'default': DEFAULT_THEME_CSS,
-            'dark': DARK_THEME_CSS,
-            'minimal': MINIMAL_THEME_CSS,
-        }
-        return themes.get(self.theme, DEFAULT_THEME_CSS)
+        from .generator_css import get_theme_css
+        return get_theme_css(self.theme)
 
-    def _render_pages(self):
+    def _render_pages(self, full_rebuild: bool = False):
         """渲染所有页面"""
-        nav_html = self._render_navigation()
+        nav_html_cache = {}
 
         for page in self.site.pages:
-            self._render_page(page, nav_html)
+            abs_path = os.path.join(self.source_dir, page.path)
+            abs_path = os.path.abspath(abs_path)
+            status = self.site._page_changed_status.get(abs_path, (True, "", True))
+            changed, content_hash, is_new = status
+
+            if not full_rebuild and not changed:
+                self.cache_manager.mark_page(page.path, changed=False, is_new=False)
+                continue
+
+            self._ensure_page_rendered(page, content_hash)
+
+            if page.lang not in nav_html_cache:
+                lang_nav_items = self._get_lang_specific_nav(page.lang)
+                nav_html_cache[page.lang] = self._render_nav_items(lang_nav_items)
+
+            self._render_page(page, nav_html_cache.get(page.lang, ''))
+
+            self.cache_manager.mark_page(page.path, changed=changed, is_new=is_new)
+            self.cache_manager.update_file_cache(abs_path, content_hash)
+
+    def _ensure_page_rendered(self, page: Page, content_hash: str):
+        """确保页面内容被渲染（用于缓存命中时重新渲染）"""
+        if page.html_content:
+            return
+
+        try:
+            filepath = os.path.join(self.source_dir, page.path)
+            with open(filepath, 'r', encoding='utf-8') as f:
+                raw_content = f.read()
+
+            from .frontmatter import parse_front_matter
+            metadata, md_content = parse_front_matter(raw_content)
+
+            if self.shortcode_processor:
+                md_content = self.shortcode_processor.process(md_content)
+
+            html_content, headings = self.site.parser.parse(md_content)
+            html_content = self.site.highlighter.highlight_code_blocks(html_content)
+            toc_html = ''
+            try:
+                from .toc import generate_toc
+                toc_html = generate_toc(headings)
+            except Exception:
+                pass
+
+            page.html_content = html_content
+            page.headings = headings
+            page.toc_html = toc_html
+            page.content = md_content
+        except Exception as e:
+            print(f"Warning: Failed to re-render cached page {page.path}: {e}")
+
+    def _get_lang_specific_nav(self, lang: str) -> List[NavItem]:
+        """获取指定语言的导航项"""
+        lang_pages = [p for p in self.site.pages if p.lang == lang]
+
+        nav_tree: Dict[str, Any] = {'_children': {}}
+        for page in lang_pages:
+            if page.is_draft and not self.include_drafts:
+                continue
+            if page.url == f"/{lang}/":
+                continue
+
+            url_for_nav = page.url
+            prefix = f"/{lang}/"
+            if url_for_nav.startswith(prefix):
+                rest = url_for_nav[len(prefix):]
+            else:
+                rest = url_for_nav.lstrip('/')
+
+            parts = rest.rstrip('/').split('/') if rest else []
+            if not parts:
+                continue
+
+            current = nav_tree
+            for i, part in enumerate(parts):
+                if part not in current['_children']:
+                    current['_children'][part] = {
+                        '_page': None,
+                        '_children': {}
+                    }
+                if i == len(parts) - 1:
+                    if current['_children'][part]['_page'] is None:
+                        current['_children'][part]['_page'] = page
+                current = current['_children'][part]
+
+        return self._build_nav_items_from_tree(nav_tree['_children'], f"/{lang}/")
+
+    def _build_nav_items_from_tree(self, nav_tree: Dict, parent_url: str) -> List[NavItem]:
+        """从导航树构建NavItem列表"""
+        items = []
+        for key, value in sorted(nav_tree.items()):
+            if key == '_page' or key == '_children':
+                continue
+            page = value.get('_page')
+            children = value.get('_children', {})
+            if page:
+                title = page.title
+                url = page.url
+            else:
+                title = key.replace('-', ' ').replace('_', ' ').title()
+                url = parent_url.rstrip('/') + '/' + key + '/'
+            child_items = self._build_nav_items_from_tree(children, url)
+            items.append(NavItem(title=title, url=url, children=child_items))
+        return items
 
     def _render_page(self, page: Page, nav_html: str):
         """渲染单个页面"""
-        page.html_content = self._process_wiki_links(page.html_content)
+        page.html_content = self._process_wiki_links(page.html_content, page.lang)
+
+        if self.plugin_manager:
+            result = self.plugin_manager.trigger_hook('on_before_render', page.html_content, page)
+            if result is not None:
+                page.html_content = result
 
         breadcrumb = self.site.get_breadcrumb(page)
         breadcrumb_html = self._render_breadcrumb(breadcrumb)
 
         has_toc = bool(page.toc_html and len(page.headings) > 2)
         has_sidebar = has_toc
+
+        lang_switch_html = self._render_language_switch(page)
+
+        reading_time = getattr(page, 'reading_time', '')
+        reading_minutes = getattr(page, 'reading_minutes', 0)
 
         context = {
             'title': page.title,
@@ -116,31 +301,91 @@ class SiteGenerator:
             'page': page,
             'tags': page.tags,
             'date': page.date,
+            'lang': page.lang,
+            'lang_switch': lang_switch_html,
+            'has_lang_switch': len(self.site.all_langs) > 1,
+            'reading_time': reading_time,
+            'reading_minutes': reading_minutes,
+            'metadata': page.metadata,
         }
 
         template_name = 'page.html'
-        user_template_dir = os.path.join(self.source_dir, '_templates')
+        user_template_dir = os.path.join(self.root_dir, '_templates')
         if os.path.exists(os.path.join(user_template_dir, template_name)):
             html = self.template_engine.render(template_name, context)
         else:
             html = self._render_default_page(context)
 
-        output_path = os.path.join(self.output_dir, page.url.lstrip('/'))
+        if self.plugin_manager:
+            result = self.plugin_manager.trigger_hook('on_after_render', html, page)
+            if result is not None:
+                html = result
 
-        if page.url == '/':
-            output_path = os.path.join(self.output_dir, 'index.html')
-        else:
-            output_path = os.path.join(output_path, 'index.html')
-
+        output_path = self._get_output_path(page.url)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(html)
 
+    def _get_output_path(self, url: str) -> str:
+        """根据URL获取输出文件路径"""
+        clean_url = url.rstrip('/')
+        if clean_url == '' or clean_url == '/':
+            return os.path.join(self.output_dir, 'index.html')
+        rel_path = clean_url.lstrip('/')
+        return os.path.join(self.output_dir, rel_path, 'index.html')
+
+    def _render_language_switch(self, page: Page) -> str:
+        """渲染语言切换导航"""
+        translations = self.site.get_page_translations(page)
+        if len(translations) <= 1:
+            return ''
+
+        lang_names = {
+            'zh': '中文', 'en': 'English', 'ja': '日本語',
+            'fr': 'Français', 'de': 'Deutsch', 'es': 'Español', 'ko': '한국어',
+        }
+
+        parts = []
+        for t in translations:
+            lang_code = t['lang']
+            display_name = lang_names.get(lang_code, lang_code)
+            if t['is_current']:
+                parts.append(
+                    f'<span class="lang-current" style="font-weight:600;color:#1976d2;">{display_name}</span>'
+                )
+            else:
+                parts.append(
+                    f'<a href="{t["url"]}" class="lang-link" style="color:#666;text-decoration:none;" '
+                    f'onmouseover="this.style.color=\'#1976d2\'" '
+                    f'onmouseout="this.style.color=\'#666\'">{display_name}</a>'
+                )
+
+        return (
+            '<div class="language-switch" style="display:inline-flex;gap:0.75rem;'
+            'padding:0.35rem 0.75rem;background:#f5f5f5;border-radius:6px;'
+            'font-size:0.85rem;margin-left:1rem;">' +
+            ' <span style="color:#999;">|</span> '.join(parts) +
+            '</div>'
+        )
+
     def _render_default_page(self, context: Dict[str, Any]) -> str:
         """渲染默认页面模板"""
+        lang_attr_map = {
+            'zh': 'zh-CN', 'en': 'en', 'ja': 'ja',
+            'fr': 'fr', 'de': 'de', 'es': 'es', 'ko': 'ko',
+        }
+        lang_attr = lang_attr_map.get(context.get('lang', 'zh'), 'zh-CN')
+
+        reading_time_block = ''
+        if context.get('reading_time'):
+            reading_time_block = (
+                f'<span class="reading-time" style="color:#666;font-size:0.9rem;'
+                f'margin-left:1rem;">📖 {context["reading_time"]}</span>'
+            )
+
         template = """<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang=\"""" + lang_attr + """\">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -150,11 +395,18 @@ class SiteGenerator:
 </head>
 <body>
     <header class="site-header">
-        <div class="container">
-            <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
-            <nav class="site-nav">
-                {{ nav }}
-            </nav>
+        <div class="container" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;">
+            <div>
+                <h1 class="site-title"><a href="/{{ lang }}/">{{ site_title }}</a></h1>
+            </div>
+            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+                <nav class="site-nav">
+                    {{ nav }}
+                </nav>
+                {{ lang_switch }}
+                <a href="/search.html" class="search-link" style="padding:0.5rem;color:#666;text-decoration:none;"
+                   onmouseover="this.style.color='#1976d2'" onmouseout="this.style.color='#666'">🔍 搜索</a>
+            </div>
         </div>
     </header>
 
@@ -179,9 +431,12 @@ class SiteGenerator:
 
                 <article class="content">
                     <h1 class="page-title">{{ title }}</h1>
-                    {% if date %}
+                    {% if date or tags or reading_time %}
                     <div class="page-meta">
+                        {% if date %}
                         <span class="date">{{ date }}</span>
+                        {% endif %}
+""" + reading_time_block + """
                         {% if tags %}
                         <span class="tags">
                             {% for tag in tags %}
@@ -206,11 +461,10 @@ class SiteGenerator:
     </footer>
 </body>
 </html>"""
-
         return self.template_engine.render_string(template, context)
 
     def _render_navigation(self) -> str:
-        """渲染导航栏"""
+        """渲染导航栏（保留旧接口兼容性）"""
         return self._render_nav_items(self.site.nav_items)
 
     def _render_nav_items(self, items: List[NavItem], level: int = 0) -> str:
@@ -247,13 +501,13 @@ class SiteGenerator:
                 parts.append(f'<a href="{item["url"]}">{item["title"]}</a>')
         return ' / '.join(parts)
 
-    def _process_wiki_links(self, html: str) -> str:
+    def _process_wiki_links(self, html: str, current_lang: str = None) -> str:
         """处理 [[page-name]] 格式的站内链接"""
         pattern = r'\[\[([^\]]+)\]\]'
 
         def replace_link(match):
             link_text = match.group(1)
-            url = self.site.resolve_wiki_link(link_text)
+            url = self.site.resolve_wiki_link(link_text, current_lang)
             if url:
                 return f'<a href="{url}">{link_text}</a>'
             else:
@@ -269,7 +523,7 @@ class SiteGenerator:
         tags_dir = os.path.join(self.output_dir, 'tags')
         os.makedirs(tags_dir, exist_ok=True)
 
-        nav_html = self._render_navigation()
+        nav_html = self._render_nav_items(self.site.nav_items) if self.site.nav_items else ''
 
         tags_list = []
         for tag, pages in sorted(self.site.tags.items()):
@@ -283,10 +537,102 @@ class SiteGenerator:
             'year': datetime.now().year,
         }
 
-        tags_index_html = self.template_engine.render_string(TAGS_INDEX_TEMPLATE, tags_index_context)
+        from .generator_css import DEFAULT_THEME_CSS
 
+        tags_index_template = """<!DOCTYPE html>
+<html lang=\"zh-CN\">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>所有标签 - {{ site_title }}</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <header class="site-header">
+        <div class="container">
+            <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
+            <nav class="site-nav">
+                {{ nav }}
+            </nav>
+        </div>
+    </header>
+
+    <main class="site-main">
+        <div class="container">
+            <nav class="breadcrumb">
+                <a href="/">首页</a> / 所有标签
+            </nav>
+
+            <article class="content">
+                <h1>所有标签</h1>
+                <div class="tag-cloud">
+                    {% for tag in tags %}
+                    <a href="/tags/{{ tag.name }}/" class="tag">{{ tag.name }} ({{ tag.count }})</a>
+                    {% endfor %}
+                </div>
+            </article>
+        </div>
+    </main>
+
+    <footer class="site-footer">
+        <div class="container">
+            <p>&copy; {{ year }} {{ site_title }}. Powered by SiteGen.</p>
+        </div>
+    </footer>
+</body>
+</html>"""
+
+        tags_index_html = self.template_engine.render_string(tags_index_template, tags_index_context)
         with open(os.path.join(tags_dir, 'index.html'), 'w', encoding='utf-8') as f:
             f.write(tags_index_html)
+
+        tag_page_template = """<!DOCTYPE html>
+<html lang=\"zh-CN\">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>标签: {{ tag }} - {{ site_title }}</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <header class="site-header">
+        <div class="container">
+            <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
+            <nav class="site-nav">
+                {{ nav }}
+            </nav>
+        </div>
+    </header>
+
+    <main class="site-main">
+        <div class="container">
+            <nav class="breadcrumb">
+                <a href="/">首页</a> / <a href="/tags/">标签</a> / {{ tag }}
+            </nav>
+
+            <article class="content">
+                <h1>标签: {{ tag }}</h1>
+                <ul class="post-list">
+                    {% for page in pages %}
+                    <li>
+                        <a href="{{ page.url }}">{{ page.title }}</a>
+                        {% if page.date %}
+                        <span class="date">{{ page.date }}</span>
+                        {% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+            </article>
+        </div>
+    </main>
+
+    <footer class="site-footer">
+        <div class="container">
+            <p>&copy; {{ year }} {{ site_title }}. Powered by SiteGen.</p>
+        </div>
+    </footer>
+</body>
+</html>"""
 
         for tag, pages in self.site.tags.items():
             tag_dir = os.path.join(tags_dir, tag)
@@ -308,12 +654,24 @@ class SiteGenerator:
                 'year': datetime.now().year,
             }
 
-            tag_html = self.template_engine.render_string(TAG_PAGE_TEMPLATE, tag_context)
-
+            tag_html = self.template_engine.render_string(tag_page_template, tag_context)
             with open(os.path.join(tag_dir, 'index.html'), 'w', encoding='utf-8') as f:
                 f.write(tag_html)
 
         print(f"Generated {len(self.site.tags)} tag pages")
+
+    def _generate_search_index_and_page(self):
+        """生成搜索索引文件和搜索页面"""
+        search_index = SearchIndexBuilder.build_index(self.site.pages)
+        SearchIndexBuilder.save_index(search_index, self.output_dir)
+
+        SearchIndexBuilder.generate_search_page(
+            output_dir=self.output_dir,
+            site_title=self.site_title,
+            all_tags=self.site.all_tags,
+            all_langs=self.site.all_langs,
+            default_lang=self.config.default_lang
+        )
 
     def _generate_sitemap(self):
         """生成sitemap.xml"""
@@ -406,7 +764,6 @@ class SiteGenerator:
 
             item_description = ET.SubElement(item, 'description')
 
-            import re
             desc_text = re.sub(r'<[^>]+>', '', page.html_content)[:500]
             item_description.text = desc_text + '...' if len(desc_text) >= 500 else desc_text
 
@@ -418,1164 +775,89 @@ class SiteGenerator:
 
         print("Generated RSS feed")
 
-
-DEFAULT_THEME_CSS = """* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    line-height: 1.6;
-    color: #333;
-    background-color: #f5f5f5;
-}
-
-.container {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 0 20px;
-}
-
-.site-header {
-    background: #fff;
-    border-bottom: 1px solid #e0e0e0;
-    padding: 1rem 0;
-    position: sticky;
-    top: 0;
-    z-index: 100;
-}
-
-.site-title {
-    font-size: 1.5rem;
-    font-weight: 600;
-}
-
-.site-title a {
-    color: #333;
-    text-decoration: none;
-}
-
-.site-nav {
-    margin-top: 0.5rem;
-}
-
-.nav-menu {
-    list-style: none;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1rem;
-}
-
-.nav-item > a {
-    color: #666;
-    text-decoration: none;
-    padding: 0.5rem 0;
-    display: inline-block;
-}
-
-.nav-item > a:hover {
-    color: #007bff;
-}
-
-.submenu {
-    list-style: none;
-    display: none;
-    position: absolute;
-    background: #fff;
-    border: 1px solid #e0e0e0;
-    padding: 0.5rem 0;
-    min-width: 150px;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-}
-
-.nav-item:hover .submenu {
-    display: block;
-}
-
-.submenu li a {
-    display: block;
-    padding: 0.5rem 1rem;
-    color: #666;
-    text-decoration: none;
-}
-
-.submenu li a:hover {
-    background: #f5f5f5;
-    color: #007bff;
-}
-
-.site-main {
-    padding: 2rem 0;
-    min-height: calc(100vh - 200px);
-}
-
-.breadcrumb {
-    margin-bottom: 1.5rem;
-    font-size: 0.9rem;
-    color: #999;
-}
-
-.breadcrumb a {
-    color: #007bff;
-    text-decoration: none;
-}
-
-.breadcrumb .current {
-    color: #666;
-}
-
-.content-wrapper {
-    display: flex;
-    gap: 2rem;
-}
-
-.content {
-    flex: 1;
-    background: #fff;
-    padding: 2rem;
-    border-radius: 8px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-}
-
-.page-title {
-    font-size: 2rem;
-    margin-bottom: 0.5rem;
-    color: #222;
-}
-
-.page-meta {
-    margin-bottom: 1.5rem;
-    color: #999;
-    font-size: 0.9rem;
-}
-
-.page-meta .tags {
-    margin-left: 1rem;
-}
-
-.tag {
-    display: inline-block;
-    background: #e9ecef;
-    color: #495057;
-    padding: 0.2rem 0.6rem;
-    border-radius: 4px;
-    font-size: 0.8rem;
-    text-decoration: none;
-    margin-right: 0.3rem;
-}
-
-.tag:hover {
-    background: #007bff;
-    color: #fff;
-}
-
-.sidebar {
-    width: 250px;
-    flex-shrink: 0;
-}
-
-.sidebar-widget {
-    background: #fff;
-    padding: 1rem;
-    border-radius: 8px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-    position: sticky;
-    top: 100px;
-}
-
-.toc {
-    font-size: 0.9rem;
-}
-
-.toc h3 {
-    margin-bottom: 0.5rem;
-    font-size: 1rem;
-}
-
-.toc ul {
-    list-style: none;
-    padding-left: 0;
-}
-
-.toc ul ul {
-    padding-left: 1rem;
-    margin-top: 0.3rem;
-}
-
-.toc li {
-    margin-bottom: 0.3rem;
-}
-
-.toc a {
-    color: #666;
-    text-decoration: none;
-}
-
-.toc a:hover {
-    color: #007bff;
-}
-
-.content h1, .content h2, .content h3, .content h4, .content h5, .content h6 {
-    margin: 1.5rem 0 1rem;
-    color: #222;
-}
-
-.content h1 { font-size: 1.8rem; }
-.content h2 { font-size: 1.5rem; border-bottom: 1px solid #e0e0e0; padding-bottom: 0.3rem; }
-.content h3 { font-size: 1.25rem; }
-.content h4 { font-size: 1.1rem; }
-
-.content p {
-    margin-bottom: 1rem;
-}
-
-.content a {
-    color: #007bff;
-    text-decoration: none;
-}
-
-.content a:hover {
-    text-decoration: underline;
-}
-
-.content strong {
-    font-weight: 600;
-}
-
-.content em {
-    font-style: italic;
-}
-
-.content code {
-    background: #f8f9fa;
-    padding: 0.2rem 0.4rem;
-    border-radius: 4px;
-    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-    font-size: 0.9em;
-}
-
-.content pre {
-    background: #f8f9fa;
-    padding: 1rem;
-    border-radius: 8px;
-    overflow-x: auto;
-    margin: 1rem 0;
-}
-
-.content pre code {
-    background: none;
-    padding: 0;
-    font-size: 0.9rem;
-    line-height: 1.5;
-}
-
-.content ul, .content ol {
-    margin: 1rem 0;
-    padding-left: 2rem;
-}
-
-.content li {
-    margin-bottom: 0.3rem;
-}
-
-.content blockquote {
-    border-left: 4px solid #007bff;
-    padding: 0.5rem 1rem;
-    margin: 1rem 0;
-    background: #f8f9fa;
-    color: #666;
-}
-
-.content hr {
-    border: none;
-    border-top: 1px solid #e0e0e0;
-    margin: 2rem 0;
-}
-
-.content table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 1rem 0;
-}
-
-.content th, .content td {
-    border: 1px solid #e0e0e0;
-    padding: 0.5rem 1rem;
-    text-align: left;
-}
-
-.content th {
-    background: #f8f9fa;
-    font-weight: 600;
-}
-
-.content tr:nth-child(even) {
-    background: #fafafa;
-}
-
-.content img {
-    max-width: 100%;
-    height: auto;
-    border-radius: 4px;
-}
-
-.post-list {
-    list-style: none;
-    padding: 0;
-}
-
-.post-list li {
-    padding: 1rem 0;
-    border-bottom: 1px solid #e0e0e0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-
-.post-list a {
-    font-size: 1.1rem;
-    font-weight: 500;
-}
-
-.post-list .date {
-    color: #999;
-    font-size: 0.9rem;
-}
-
-.tag-cloud {
-    margin-top: 1.5rem;
-}
-
-.tag-cloud .tag {
-    margin: 0.3rem;
-    font-size: 0.9rem;
-}
-
-.keyword { color: #0033b3; font-weight: 600; }
-.string { color: #067d17; }
-.number { color: #1750eb; }
-.comment { color: #8c8c8c; font-style: italic; }
-.function { color: #795da3; }
-.tag { color: #63a35c; }
-.attr { color: #6f42c1; }
-.variable { color: #005cc5; }
-.property { color: #6f42c1; }
-.selector { color: #22863a; }
-.key { color: #005cc5; }
-
-.site-footer {
-    background: #fff;
-    border-top: 1px solid #e0e0e0;
-    padding: 1.5rem 0;
-    text-align: center;
-    color: #999;
-    font-size: 0.9rem;
-}
-
-@media (max-width: 768px) {
-    .content-wrapper {
-        flex-direction: column;
-    }
-
-    .sidebar {
-        width: 100%;
-        order: 2;
-    }
-
-    .sidebar-widget {
-        position: static;
-    }
-
-    .nav-menu {
-        gap: 0.5rem;
-    }
-
-    .content {
-        padding: 1.5rem;
-    }
-
-    .page-title {
-        font-size: 1.5rem;
-    }
-}
-"""
-
-DARK_THEME_CSS = """* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    line-height: 1.6;
-    color: #e0e0e0;
-    background-color: #1a1a2e;
-}
-
-.container {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 0 20px;
-}
-
-.site-header {
-    background: #16213e;
-    border-bottom: 1px solid #0f3460;
-    padding: 1rem 0;
-    position: sticky;
-    top: 0;
-    z-index: 100;
-}
-
-.site-title {
-    font-size: 1.5rem;
-    font-weight: 600;
-}
-
-.site-title a {
-    color: #e0e0e0;
-    text-decoration: none;
-}
-
-.site-nav {
-    margin-top: 0.5rem;
-}
-
-.nav-menu {
-    list-style: none;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1rem;
-}
-
-.nav-item > a {
-    color: #a0a0a0;
-    text-decoration: none;
-    padding: 0.5rem 0;
-    display: inline-block;
-}
-
-.nav-item > a:hover {
-    color: #e94560;
-}
-
-.submenu {
-    list-style: none;
-    display: none;
-    position: absolute;
-    background: #16213e;
-    border: 1px solid #0f3460;
-    padding: 0.5rem 0;
-    min-width: 150px;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.3);
-}
-
-.nav-item:hover .submenu {
-    display: block;
-}
-
-.submenu li a {
-    display: block;
-    padding: 0.5rem 1rem;
-    color: #a0a0a0;
-    text-decoration: none;
-}
-
-.submenu li a:hover {
-    background: #0f3460;
-    color: #e94560;
-}
-
-.site-main {
-    padding: 2rem 0;
-    min-height: calc(100vh - 200px);
-}
-
-.breadcrumb {
-    margin-bottom: 1.5rem;
-    font-size: 0.9rem;
-    color: #888;
-}
-
-.breadcrumb a {
-    color: #e94560;
-    text-decoration: none;
-}
-
-.breadcrumb .current {
-    color: #a0a0a0;
-}
-
-.content-wrapper {
-    display: flex;
-    gap: 2rem;
-}
-
-.content {
-    flex: 1;
-    background: #16213e;
-    padding: 2rem;
-    border-radius: 8px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
-}
-
-.page-title {
-    font-size: 2rem;
-    margin-bottom: 0.5rem;
-    color: #f0f0f0;
-}
-
-.page-meta {
-    margin-bottom: 1.5rem;
-    color: #888;
-    font-size: 0.9rem;
-}
-
-.page-meta .tags {
-    margin-left: 1rem;
-}
-
-.tag {
-    display: inline-block;
-    background: #0f3460;
-    color: #a0a0a0;
-    padding: 0.2rem 0.6rem;
-    border-radius: 4px;
-    font-size: 0.8rem;
-    text-decoration: none;
-    margin-right: 0.3rem;
-}
-
-.tag:hover {
-    background: #e94560;
-    color: #fff;
-}
-
-.sidebar {
-    width: 250px;
-    flex-shrink: 0;
-}
-
-.sidebar-widget {
-    background: #16213e;
-    padding: 1rem;
-    border-radius: 8px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
-    position: sticky;
-    top: 100px;
-}
-
-.toc {
-    font-size: 0.9rem;
-}
-
-.toc h3 {
-    margin-bottom: 0.5rem;
-    font-size: 1rem;
-    color: #f0f0f0;
-}
-
-.toc ul {
-    list-style: none;
-    padding-left: 0;
-}
-
-.toc ul ul {
-    padding-left: 1rem;
-    margin-top: 0.3rem;
-}
-
-.toc li {
-    margin-bottom: 0.3rem;
-}
-
-.toc a {
-    color: #a0a0a0;
-    text-decoration: none;
-}
-
-.toc a:hover {
-    color: #e94560;
-}
-
-.content h1, .content h2, .content h3, .content h4, .content h5, .content h6 {
-    margin: 1.5rem 0 1rem;
-    color: #f0f0f0;
-}
-
-.content h1 { font-size: 1.8rem; }
-.content h2 { font-size: 1.5rem; border-bottom: 1px solid #0f3460; padding-bottom: 0.3rem; }
-.content h3 { font-size: 1.25rem; }
-.content h4 { font-size: 1.1rem; }
-
-.content p {
-    margin-bottom: 1rem;
-}
-
-.content a {
-    color: #e94560;
-    text-decoration: none;
-}
-
-.content a:hover {
-    text-decoration: underline;
-}
-
-.content strong {
-    font-weight: 600;
-    color: #f0f0f0;
-}
-
-.content em {
-    font-style: italic;
-}
-
-.content code {
-    background: #0f3460;
-    padding: 0.2rem 0.4rem;
-    border-radius: 4px;
-    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-    font-size: 0.9em;
-    color: #f8c555;
-}
-
-.content pre {
-    background: #0f3460;
-    padding: 1rem;
-    border-radius: 8px;
-    overflow-x: auto;
-    margin: 1rem 0;
-}
-
-.content pre code {
-    background: none;
-    padding: 0;
-    font-size: 0.9rem;
-    line-height: 1.5;
-    color: #e0e0e0;
-}
-
-.content ul, .content ol {
-    margin: 1rem 0;
-    padding-left: 2rem;
-}
-
-.content li {
-    margin-bottom: 0.3rem;
-}
-
-.content blockquote {
-    border-left: 4px solid #e94560;
-    padding: 0.5rem 1rem;
-    margin: 1rem 0;
-    background: #0f3460;
-    color: #a0a0a0;
-}
-
-.content hr {
-    border: none;
-    border-top: 1px solid #0f3460;
-    margin: 2rem 0;
-}
-
-.content table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 1rem 0;
-}
-
-.content th, .content td {
-    border: 1px solid #0f3460;
-    padding: 0.5rem 1rem;
-    text-align: left;
-}
-
-.content th {
-    background: #0f3460;
-    font-weight: 600;
-    color: #f0f0f0;
-}
-
-.content tr:nth-child(even) {
-    background: #1a1a2e;
-}
-
-.content img {
-    max-width: 100%;
-    height: auto;
-    border-radius: 4px;
-}
-
-.post-list {
-    list-style: none;
-    padding: 0;
-}
-
-.post-list li {
-    padding: 1rem 0;
-    border-bottom: 1px solid #0f3460;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-
-.post-list a {
-    font-size: 1.1rem;
-    font-weight: 500;
-}
-
-.post-list .date {
-    color: #888;
-    font-size: 0.9rem;
-}
-
-.tag-cloud {
-    margin-top: 1.5rem;
-}
-
-.tag-cloud .tag {
-    margin: 0.3rem;
-    font-size: 0.9rem;
-}
-
-.keyword { color: #ff79c6; font-weight: 600; }
-.string { color: #f1fa8c; }
-.number { color: #bd93f9; }
-.comment { color: #6272a4; font-style: italic; }
-.function { color: #50fa7b; }
-.tag { color: #ff79c6; }
-.attr { color: #8be9fd; }
-.variable { color: #ffb86c; }
-.property { color: #ff79c6; }
-.selector { color: #50fa7b; }
-.key { color: #8be9fd; }
-
-.site-footer {
-    background: #16213e;
-    border-top: 1px solid #0f3460;
-    padding: 1.5rem 0;
-    text-align: center;
-    color: #888;
-    font-size: 0.9rem;
-}
-
-@media (max-width: 768px) {
-    .content-wrapper {
-        flex-direction: column;
-    }
-
-    .sidebar {
-        width: 100%;
-        order: 2;
-    }
-
-    .sidebar-widget {
-        position: static;
-    }
-
-    .nav-menu {
-        gap: 0.5rem;
-    }
-
-    .content {
-        padding: 1.5rem;
-    }
-
-    .page-title {
-        font-size: 1.5rem;
-    }
-}
-"""
-
-MINIMAL_THEME_CSS = """* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-body {
-    font-family: Georgia, "Times New Roman", serif;
-    line-height: 1.7;
-    color: #222;
-    background-color: #fff;
-    font-size: 17px;
-}
-
-.container {
-    max-width: 700px;
-    margin: 0 auto;
-    padding: 0 20px;
-}
-
-.site-header {
-    padding: 3rem 0 1.5rem;
-    border-bottom: 1px solid #eee;
-}
-
-.site-title {
-    font-size: 1.8rem;
-    font-weight: normal;
-    text-align: center;
-}
-
-.site-title a {
-    color: #222;
-    text-decoration: none;
-}
-
-.site-nav {
-    margin-top: 1rem;
-    text-align: center;
-}
-
-.nav-menu {
-    list-style: none;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1.5rem;
-    justify-content: center;
-}
-
-.nav-item > a {
-    color: #666;
-    text-decoration: none;
-    font-size: 0.95rem;
-}
-
-.nav-item > a:hover {
-    color: #222;
-}
-
-.submenu {
-    display: none;
-}
-
-.site-main {
-    padding: 2rem 0 3rem;
-    min-height: calc(100vh - 200px);
-}
-
-.breadcrumb {
-    margin-bottom: 2rem;
-    font-size: 0.85rem;
-    color: #999;
-}
-
-.breadcrumb a {
-    color: #666;
-    text-decoration: none;
-}
-
-.breadcrumb .current {
-    color: #222;
-}
-
-.content-wrapper {
-    display: block;
-}
-
-.content {
-    background: #fff;
-}
-
-.page-title {
-    font-size: 2.2rem;
-    margin-bottom: 1rem;
-    font-weight: normal;
-    text-align: left;
-    line-height: 1.3;
-}
-
-.page-meta {
-    margin-bottom: 2rem;
-    color: #999;
-    font-size: 0.9rem;
-    font-style: italic;
-}
-
-.page-meta .tags {
-    margin-left: 1rem;
-}
-
-.tag {
-    display: inline-block;
-    color: #666;
-    text-decoration: none;
-    margin-right: 0.5rem;
-    font-style: normal;
-}
-
-.tag:hover {
-    color: #222;
-    text-decoration: underline;
-}
-
-.sidebar {
-    display: none;
-}
-
-.content h1, .content h2, .content h3, .content h4, .content h5, .content h6 {
-    margin: 2rem 0 1rem;
-    font-weight: normal;
-    color: #222;
-}
-
-.content h1 { font-size: 1.8rem; }
-.content h2 { font-size: 1.5rem; }
-.content h3 { font-size: 1.25rem; }
-.content h4 { font-size: 1.1rem; }
-
-.content p {
-    margin-bottom: 1.2rem;
-}
-
-.content a {
-    color: #222;
-    text-decoration: underline;
-}
-
-.content a:hover {
-    color: #000;
-}
-
-.content strong {
-    font-weight: bold;
-}
-
-.content em {
-    font-style: italic;
-}
-
-.content code {
-    background: #f7f7f7;
-    padding: 0.2rem 0.4rem;
-    border-radius: 3px;
-    font-family: "SFMono-Regular", Consolas, Menlo, monospace;
-    font-size: 0.85em;
-}
-
-.content pre {
-    background: #f7f7f7;
-    padding: 1rem 1.2rem;
-    border-radius: 5px;
-    overflow-x: auto;
-    margin: 1.5rem 0;
-    font-size: 0.9rem;
-}
-
-.content pre code {
-    background: none;
-    padding: 0;
-}
-
-.content ul, .content ol {
-    margin: 1.2rem 0;
-    padding-left: 1.8rem;
-}
-
-.content li {
-    margin-bottom: 0.4rem;
-}
-
-.content blockquote {
-    border-left: 3px solid #ddd;
-    padding: 0.5rem 1rem 0.5rem 1.5rem;
-    margin: 1.5rem 0;
-    color: #666;
-    font-style: italic;
-}
-
-.content hr {
-    border: none;
-    border-top: 1px solid #eee;
-    margin: 2.5rem 0;
-}
-
-.content table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 1.5rem 0;
-    font-size: 0.95rem;
-}
-
-.content th, .content td {
-    border-bottom: 1px solid #eee;
-    padding: 0.7rem 0.5rem;
-    text-align: left;
-}
-
-.content th {
-    font-weight: 600;
-    border-bottom: 2px solid #ddd;
-}
-
-.content img {
-    max-width: 100%;
-    height: auto;
-    border-radius: 3px;
-}
-
-.post-list {
-    list-style: none;
-    padding: 0;
-}
-
-.post-list li {
-    padding: 1.2rem 0;
-    border-bottom: 1px solid #eee;
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-}
-
-.post-list a {
-    font-size: 1.1rem;
-    text-decoration: none;
-}
-
-.post-list a:hover {
-    text-decoration: underline;
-}
-
-.post-list .date {
-    color: #999;
-    font-size: 0.85rem;
-    font-style: italic;
-}
-
-.tag-cloud {
-    margin-top: 1.5rem;
-}
-
-.tag-cloud .tag {
-    margin: 0.3rem;
-    font-size: 0.95rem;
-}
-
-.keyword { color: #a71d5d; font-weight: 600; }
-.string { color: #183691; }
-.number { color: #0086b3; }
-.comment { color: #969896; font-style: italic; }
-.function { color: #795da3; }
-.tag { color: #63a35c; }
-.attr { color: #0086b3; }
-
-.site-footer {
-    border-top: 1px solid #eee;
-    padding: 2rem 0;
-    text-align: center;
-    color: #999;
-    font-size: 0.85rem;
-}
-
-@media (max-width: 600px) {
-    body {
-        font-size: 16px;
-    }
-
-    .page-title {
-        font-size: 1.8rem;
-    }
-
-    .post-list li {
-        flex-direction: column;
-        gap: 0.3rem;
-    }
-}
-"""
-
-TAGS_INDEX_TEMPLATE = """<!DOCTYPE html>
-<html lang="zh-CN">
+    def _generate_language_redirect_index(self):
+        """生成根目录的语言重定向首页"""
+        default_lang = self.config.default_lang
+
+        if not self.site.all_langs:
+            langs = [default_lang]
+        else:
+            langs = self.site.all_langs
+
+        redirect_html = f"""<!DOCTYPE html>
+<html lang=\"{default_lang}\">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>所有标签 - {{ site_title }}</title>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <meta http-equiv="refresh" content="0; url=/{default_lang}/">
+    <title>{self.site_title}</title>
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            background: #f5f5f5;
+            margin: 0;
+        }}
+        .redirect-box {{
+            text-align: center;
+            background: white;
+            padding: 3rem;
+            border-radius: 12px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.08);
+            max-width: 400px;
+        }}
+        .site-title {{
+            font-size: 1.8rem;
+            color: #222;
+            margin-bottom: 1rem;
+        }}
+        .loading {{
+            color: #666;
+            margin-bottom: 1.5rem;
+        }}
+        .lang-links {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            justify-content: center;
+        }}
+        .lang-link {{
+            display: inline-block;
+            padding: 0.5rem 1rem;
+            background: #2196f3;
+            color: white;
+            text-decoration: none;
+            border-radius: 6px;
+            transition: background 0.2s;
+        }}
+        .lang-link:hover {{
+            background: #1976d2;
+        }}
+    </style>
 </head>
 <body>
-    <header class="site-header">
-        <div class="container">
-            <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
-            <nav class="site-nav">
-                {{ nav }}
-            </nav>
+    <div class="redirect-box">
+        <h1 class="site-title">{self.site_title}</h1>
+        <p class="loading">正在跳转到默认语言版本...</p>
+        <p style="color:#999;font-size:0.9rem;margin-bottom:1rem;">
+            请选择语言 / Select language:
+        </p>
+        <div class="lang-links">
+            {"".join([f'<a class="lang-link" href="/{lang}/">{lang.upper()}</a>' for lang in langs])}
         </div>
-    </header>
-
-    <main class="site-main">
-        <div class="container">
-            <nav class="breadcrumb">
-                <a href="/">首页</a> / 所有标签
-            </nav>
-
-            <article class="content">
-                <h1>所有标签</h1>
-                <div class="tag-cloud">
-                    {% for tag in tags %}
-                    <a href="/tags/{{ tag.name }}/" class="tag">{{ tag.name }} ({{ tag.count }})</a>
-                    {% endfor %}
-                </div>
-            </article>
-        </div>
-    </main>
-
-    <footer class="site-footer">
-        <div class="container">
-            <p>&copy; {{ year }} {{ site_title }}. Powered by SiteGen.</p>
-        </div>
-    </footer>
+    </div>
+    <script>
+        setTimeout(function() {{
+            window.location.replace("/{default_lang}/");
+        }}, 100);
+    </script>
 </body>
-</html>
-"""
+</html>"""
 
-TAG_PAGE_TEMPLATE = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>标签: {{ tag }} - {{ site_title }}</title>
-    <link rel="stylesheet" href="/static/css/style.css">
-</head>
-<body>
-    <header class="site-header">
-        <div class="container">
-            <h1 class="site-title"><a href="/">{{ site_title }}</a></h1>
-            <nav class="site-nav">
-                {{ nav }}
-            </nav>
-        </div>
-    </header>
-
-    <main class="site-main">
-        <div class="container">
-            <nav class="breadcrumb">
-                <a href="/">首页</a> / <a href="/tags/">标签</a> / {{ tag }}
-            </nav>
-
-            <article class="content">
-                <h1>标签: {{ tag }}</h1>
-                <ul class="post-list">
-                    {% for page in pages %}
-                    <li>
-                        <a href="{{ page.url }}">{{ page.title }}</a>
-                        {% if page.date %}
-                        <span class="date">{{ page.date }}</span>
-                        {% endif %}
-                    </li>
-                    {% endfor %}
-                </ul>
-            </article>
-        </div>
-    </main>
-
-    <footer class="site-footer">
-        <div class="container">
-            <p>&copy; {{ year }} {{ site_title }}. Powered by SiteGen.</p>
-        </div>
-    </footer>
-</body>
-</html>
-"""
+        index_path = os.path.join(self.output_dir, 'index.html')
+        with open(index_path, 'w', encoding='utf-8') as f:
+            f.write(redirect_html)
+        print(f"Generated language redirect index (default: {default_lang})")

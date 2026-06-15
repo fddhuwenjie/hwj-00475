@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .generator import SiteGenerator
+from .site import SiteConfig
+from .cache import CacheManager
 
 
 def main():
@@ -23,12 +25,14 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 命令示例:
-  python sitegen.py build              # 构建站点
-  python sitegen.py build --theme dark # 使用暗色主题
-  python sitegen.py build --drafts     # 包含草稿
-  python sitegen.py serve --port 8000  # 启动预览服务器
-  python sitegen.py clean              # 清理输出目录
-  python sitegen.py new "文章标题"     # 创建新文章
+  python sitegen.py build                    # 构建站点
+  python sitegen.py build --theme dark       # 使用暗色主题
+  python sitegen.py build --drafts           # 包含草稿
+  python sitegen.py build --lang en          # 只构建英文版本
+  python sitegen.py build --force            # 强制全量重建忽略缓存
+  python sitegen.py serve --port 8000        # 启动预览服务器
+  python sitegen.py clean                    # 清理输出目录和缓存
+  python sitegen.py new "文章标题" --lang zh # 创建中文新文章
         """
     )
 
@@ -46,6 +50,10 @@ def main():
                               help='源文件目录 (默认: 当前目录)')
     build_parser.add_argument('--output', default='_site',
                               help='输出目录 (默认: _site)')
+    build_parser.add_argument('--lang', type=str, default=None,
+                              help='只构建指定语言版本 (如: zh, en)')
+    build_parser.add_argument('--force', action='store_true',
+                              help='强制全量重建，忽略缓存')
 
     serve_parser = subparsers.add_parser('serve', help='启动本地预览服务器')
     serve_parser.add_argument('--port', type=int, default=8000,
@@ -59,6 +67,10 @@ def main():
                               help='源文件目录 (默认: 当前目录)')
     serve_parser.add_argument('--output', default='_site',
                               help='输出目录 (默认: _site)')
+    serve_parser.add_argument('--lang', type=str, default=None,
+                              help='只构建指定语言版本 (如: zh, en)')
+    serve_parser.add_argument('--force', action='store_true',
+                              help='强制全量重建，忽略缓存')
 
     clean_parser = subparsers.add_parser('clean', help='清理输出目录')
     clean_parser.add_argument('--output', default='_site',
@@ -72,6 +84,8 @@ def main():
                             help='标签，用逗号分隔')
     new_parser.add_argument('--draft', action='store_true',
                             help='标记为草稿')
+    new_parser.add_argument('--lang', type=str, default=None,
+                            help='文章语言 (如: zh, en)，作为文件名后缀')
 
     args = parser.parse_args()
 
@@ -92,14 +106,16 @@ def cmd_build(args):
     source_dir = os.path.abspath(args.source)
     output_dir = os.path.abspath(args.output)
 
-    site_title = _get_site_title(source_dir)
+    site_config = _load_site_config(source_dir)
 
     generator = SiteGenerator(
         source_dir=source_dir,
         output_dir=output_dir,
         theme=args.theme,
         include_drafts=args.drafts,
-        site_title=site_title
+        target_lang=args.lang,
+        force_rebuild=args.force,
+        config=site_config
     )
 
     generator.build()
@@ -114,14 +130,16 @@ def cmd_serve(args):
     source_dir = os.path.abspath(args.source)
     output_dir = os.path.abspath(args.output)
 
-    site_title = _get_site_title(source_dir)
+    site_config = _load_site_config(source_dir)
 
     generator = SiteGenerator(
         source_dir=source_dir,
         output_dir=output_dir,
         theme=args.theme,
         include_drafts=args.drafts,
-        site_title=site_title
+        target_lang=args.lang,
+        force_rebuild=args.force,
+        config=site_config
     )
 
     generator.build()
@@ -142,12 +160,19 @@ def cmd_serve(args):
 def cmd_clean(args):
     """clean命令"""
     output_dir = os.path.abspath(args.output)
+    source_dir = os.path.abspath('.')
 
     if os.path.exists(output_dir):
         shutil.rmtree(output_dir)
         print(f"Cleaned {output_dir}")
     else:
         print(f"Nothing to clean: {output_dir} does not exist")
+
+    cache_manager = CacheManager(source_dir)
+    if cache_manager.clean_cache():
+        print(f"Cleaned cache file: {cache_manager.cache_file}")
+    else:
+        print("No cache file to clean")
 
 
 def cmd_new(args):
@@ -157,12 +182,16 @@ def cmd_new(args):
 
     slug = _slugify(title)
     today = datetime.now().strftime('%Y-%m-%d')
+    lang = args.lang
 
     tags_list = [t.strip() for t in args.tags.split(',') if t.strip()]
 
     os.makedirs(target_dir, exist_ok=True)
 
-    filename = f"{slug}.md"
+    if lang:
+        filename = f"{slug}.{lang}.md"
+    else:
+        filename = f"{slug}.md"
     filepath = os.path.join(target_dir, filename)
 
     if os.path.exists(filepath):
@@ -175,10 +204,12 @@ def cmd_new(args):
     else:
         tags_line = 'tags: []'
 
+    lang_line = f'lang: {lang}\n' if lang else ''
+
     content = f"""---
 title: "{title}"
 date: {today}
-{tags_line}
+{lang_line}{tags_line}
 draft: {'true' if args.draft else 'false'}
 ---
 
@@ -197,18 +228,35 @@ draft: {'true' if args.draft else 'false'}
     print(f"Created new post: {filepath}")
 
 
-def _get_site_title(source_dir: str) -> str:
-    """获取站点标题"""
+def _load_site_config(source_dir: str) -> SiteConfig:
+    """加载完整站点配置"""
+    config = SiteConfig()
     config_path = os.path.join(source_dir, 'sitegen.config')
+    if not os.path.exists(config_path):
+        config_path = os.path.join(source_dir, 'content', 'sitegen.config')
     if os.path.exists(config_path):
         try:
             with open(config_path, 'r', encoding='utf-8') as f:
                 for line in f:
-                    if line.startswith('title='):
-                        return line.strip().split('=', 1)[1]
-        except Exception:
-            pass
-    return 'My Site'
+                    line = line.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    key, value = line.split('=', 1)
+                    key = key.strip()
+                    value = value.strip()
+                    if key == 'title':
+                        config.title = value
+                    elif key == 'default_lang':
+                        config.default_lang = value
+                    elif key == 'supported_langs':
+                        config.supported_langs = [v.strip() for v in value.split(',') if v.strip()]
+                    elif key == 'base_url':
+                        config.base_url = value
+        except Exception as e:
+            print(f"Warning: Error loading config: {e}")
+    if config.default_lang not in config.supported_langs:
+        config.supported_langs.insert(0, config.default_lang)
+    return config
 
 
 def _slugify(text: str) -> str:
