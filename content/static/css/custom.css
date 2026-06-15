@@ -1,0 +1,28 @@
+/* 自定义样式 */
+
+/* 你可以在这里添加自定义CSS */
+/* 这些样式会叠加在主题样式之上 */
+
+/* 示例：自定义代码块样式 */
+/*
+.content pre {
+    border: 1px solid #e0e0e0;
+    position: relative;
+}
+
+.content pre::before {
+    content: "CODE";
+    position: absolute;
+    top: 0;
+    right: 10px;
+    font-size: 0.75rem;
+    color: #999;
+}
+*/
+
+/* 示例：自定义引用块 */
+/*
+.content blockquote {
+    background: linear-gradient(to right, #f0f9ff, #ffffff);
+}
+*/
